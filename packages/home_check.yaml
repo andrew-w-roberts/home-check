@@ -1,0 +1,65 @@
+# Home Check for Home Assistant, version 0.2.0 (MIT licence)
+# Save as /config/packages/home_check.yaml, then restart Home Assistant.
+# configuration.yaml needs:   homeassistant:  packages: !include_dir_named packages
+# Read-only: it creates sensors and changes no device or automation.
+template:
+  - triggers:
+      - trigger: homeassistant
+        event: start
+      - trigger: time_pattern
+        minutes: "5"
+    variables:
+      offline: >-
+        {% set ns = namespace(seen=[], dead=[]) %}
+        {%- for s in states if s.state == 'unavailable' and s.domain not in ['button','scene','event','update','notify','automation','script'] and (now() - s.last_changed).total_seconds() > 3600 -%}
+        {%- set d = device_id(s.entity_id) -%}
+        {%- if d and d not in ns.seen -%}
+        {%- set ns.seen = ns.seen + [d] -%}
+        {%- set main = device_entities(d) | reject('match','^(button|scene|event|update|notify)\\.') | list -%}
+        {%- set other = main | reject('match','^(media_player|remote)\\.') | list | count -%}
+        {%- set live = main | map('states') | reject('in',['unavailable','unknown']) | list | count -%}
+        {%- if live == 0 and other > 0 and 'home_check_ignore' not in labels(d) -%}{%- set ns.dead = ns.dead + [device_attr(d,'name_by_user') or device_attr(d,'name')] -%}{%- endif -%}
+        {%- endif -%}
+        {%- endfor -%}
+        {{ ns.dead | unique | sort | list }}
+      low_batteries: >-
+        {% set b = namespace(l=[]) %}
+        {%- for s in states.sensor if s.attributes.get('device_class') == 'battery' and s.attributes.get('unit_of_measurement') == '%' and is_number(s.state) and s.state | float < 20 and device_id(s.entity_id) and 'home_check_ignore' not in labels(device_id(s.entity_id)) -%}
+        {%- set b.l = b.l + [s.name ~ ' ' ~ s.state ~ '%'] -%}
+        {%- endfor -%}
+        {{ b.l }}
+      updates: "{{ states.update | selectattr('state','eq','on') | map(attribute='name') | list }}"
+      broken_automations: "{{ states.automation | selectattr('state','eq','unavailable') | map(attribute='name') | list }}"
+      backup_age: >-
+        {% set t = states('sensor.backup_last_successful_automatic_backup') | as_datetime(none) %}
+        {{ ((now() - t).total_seconds() / 86400) | round(1) if t else 999 }}
+    sensor:
+      - name: Home check devices offline
+        unique_id: home_check_devices_offline
+        state: "{{ offline | count }}"
+        attributes:
+          items: "{{ offline }}"
+      - name: Home check low batteries
+        unique_id: home_check_low_batteries
+        state: "{{ low_batteries | count }}"
+        attributes:
+          items: "{{ low_batteries }}"
+      - name: Home check updates waiting
+        unique_id: home_check_updates_waiting
+        state: "{{ updates | count }}"
+        attributes:
+          items: "{{ updates }}"
+      - name: Home check broken automations
+        unique_id: home_check_broken_automations
+        state: "{{ broken_automations | count }}"
+        attributes:
+          items: "{{ broken_automations }}"
+      - name: Home check backup age
+        unique_id: home_check_backup_age
+        unit_of_measurement: d
+        state: "{{ backup_age }}"
+      - name: Home check status
+        unique_id: home_check_status
+        state: >-
+          {{ 'Attention' if (offline | count > 0) or (low_batteries | count > 0)
+             or (broken_automations | count > 0) or (backup_age | float(999) > 8) else 'Healthy' }}
